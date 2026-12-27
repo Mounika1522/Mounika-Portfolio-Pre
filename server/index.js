@@ -98,4 +98,4 @@ app.use(async (req, res) => {
   }
   res.status(page === "404" ? 404 : 200).send(html);
 });
-app.listen(PORT, () => console.log(`Portfolio: http://localhost:${PORT}`));
+app.listen(PORT, "0.0.0.0", () => console.log(`Portfolio listening on ${PORT}`));
