@@ -7,6 +7,7 @@
     "predev": "node server/setup.js",
     "dev": "node server/index.js --dev",
     "build": "vite build",
+    "test:save": "node --test test/portfolioSave.test.js",
     "db:migrate": "node scripts/migrate.js"
   },
   "dependencies": {

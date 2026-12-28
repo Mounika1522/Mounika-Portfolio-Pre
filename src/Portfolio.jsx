@@ -1,4 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
+import WelcomeMessage from "./WelcomeMessage.jsx";
+import LandingPage from "./LandingPage.jsx";
+import { createPortfolioSaver } from "./portfolioSave.js";
 import {
   Mail,
   Phone,
@@ -245,6 +248,17 @@ const BASE_DATA = {
     fileData: null, // DataURL when replaced via Admin
     updatedAt: "Default Resume Data",
   },
+  landingPageSettings: {
+    name: "Kodige Mounika",
+    tagline: "I build responsive React dashboards and web apps.",
+    profilePhoto: null,
+    exploreButtonText: "Explore My Portfolio →",
+  },
+  welcomeMessageSettings: {
+    photo: null,
+    heading: "Welcome!",
+    subtitle: "Opening my portfolio...",
+  },
 };
 
 const STORAGE_KEY = "kodige_mounika_portfolio_v1";
@@ -296,6 +310,80 @@ function upgrade(d) {
   };
 }
 const DEFAULT_PORTFOLIO_DATA = upgrade(BASE_DATA);
+const MAX_COMPRESSED_IMAGE_BYTES = 450 * 1024;
+const MAX_SOURCE_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_RESUME_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_PORTFOLIO_PAYLOAD_BYTES = 7.5 * 1024 * 1024;
+
+export function normalizePortfolioData(saved) {
+  const data = saved ? upgrade(saved) : DEFAULT_PORTFOLIO_DATA;
+  return {
+    ...data,
+    landingPageSettings: {
+      ...DEFAULT_PORTFOLIO_DATA.landingPageSettings,
+      ...(data.landingPageSettings || {}),
+    },
+    welcomeMessageSettings: {
+      ...DEFAULT_PORTFOLIO_DATA.welcomeMessageSettings,
+      ...(data.welcomeMessageSettings || {}),
+    },
+  };
+}
+
+async function compressImageFile(file) {
+  const supportedTypes = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+  if (!supportedTypes.includes(file.type)) {
+    throw new Error("Choose a JPG, PNG, GIF, or WebP image.");
+  }
+  if (file.size > MAX_SOURCE_IMAGE_BYTES) {
+    throw new Error("Choose an image smaller than 12 MB.");
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  const image = new Image();
+  try {
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = () => reject(new Error("This image could not be opened."));
+      image.src = objectUrl;
+    });
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+
+  let width = image.naturalWidth;
+  let height = image.naturalHeight;
+  const initialScale = Math.min(1, 1200 / Math.max(width, height));
+  width = Math.round(width * initialScale);
+  height = Math.round(height * initialScale);
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Image compression is unavailable.");
+
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    canvas.width = width;
+    canvas.height = height;
+    context.drawImage(image, 0, 0, width, height);
+    const quality = Math.max(0.42, 0.82 - attempt * 0.08);
+    const blob = await new Promise((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", quality),
+    );
+    if (!blob) throw new Error("This image could not be compressed.");
+    if (blob.size <= MAX_COMPRESSED_IMAGE_BYTES) {
+      return await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () =>
+          reject(new Error("The compressed image could not be read."));
+        reader.readAsDataURL(blob);
+      });
+    }
+    width = Math.max(1, Math.round(width * 0.8));
+    height = Math.max(1, Math.round(height * 0.8));
+  }
+
+  throw new Error("The image is too large after compression. Choose another image.");
+}
 
 const ICONS = {
   react: "react",
@@ -485,11 +573,13 @@ const ProjectMockup = ({ project, accent }) => {
   );
 };
 
-export default function App() {
+export default function App({ initialWelcomeMessage }) {
   // Load persisted data or fall back to Kodige Mounika's default resume data
   const [data, setData] = useState(DEFAULT_PORTFOLIO_DATA);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [pendingDelete, setPendingDelete] = useState(null);
+  const portfolioRequest = useRef(false);
 
   // View routing: 'portfolio' | 'admin-login' | 'admin-dashboard'
   const [view, setView] = useState(
@@ -507,6 +597,44 @@ export default function App() {
 
   // Admin Dashboard tab
   const [adminTab, setAdminTab] = useState("overview");
+  const [landingDraft, setLandingDraft] = useState(
+    DEFAULT_PORTFOLIO_DATA.landingPageSettings,
+  );
+  const [landingDraftDirty, setLandingDraftDirty] = useState(false);
+  const [landingResumeDraft, setLandingResumeDraft] = useState(
+    DEFAULT_PORTFOLIO_DATA.resumeFile,
+  );
+  const [landingResumeDirty, setLandingResumeDirty] = useState(false);
+  const [welcomeDraft, setWelcomeDraft] = useState(
+    DEFAULT_PORTFOLIO_DATA.welcomeMessageSettings,
+  );
+  const [welcomeDraftDirty, setWelcomeDraftDirty] = useState(false);
+  const [landingSaveFeedback, setLandingSaveFeedback] = useState({
+    status: "idle",
+    message: "",
+  });
+  const [welcomeSaveFeedback, setWelcomeSaveFeedback] = useState({
+    status: "idle",
+    message: "",
+  });
+  const [pendingSaveCount, setPendingSaveCount] = useState(0);
+  const [previewMode, setPreviewMode] = useState(null);
+  const portfolioSaver = useRef(null);
+  if (!portfolioSaver.current) {
+    portfolioSaver.current = createPortfolioSaver({
+      fetchImpl: (url, options) => fetch(url, options),
+      maxBytes: MAX_PORTFOLIO_PAYLOAD_BYTES,
+      onPendingChange: (change) =>
+        setPendingSaveCount((count) => Math.max(0, count + change)),
+      onUnauthorized: () => {
+        setIsAdminAuth(false);
+        setLoginError("Your Admin session expired. Sign in again and retry.");
+        setView("admin-login");
+      },
+      onRequestError: (error) =>
+        console.error("Portfolio save request failed:", error),
+    });
+  }
 
   // Contact form state
   const [contactForm, setContactForm] = useState({
@@ -515,52 +643,78 @@ export default function App() {
     message: "",
   });
 
-  useEffect(() => {
-    (async () => {
-      try {
-        let saved = await (await fetch("/api/portfolio")).json();
-        const admin = window.__PAGE__ === "admin";
-        if (!saved && admin)
-          saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-        let next = saved ? upgrade(saved) : DEFAULT_PORTFOLIO_DATA;
-        const mode = localStorage.getItem("theme");
-        if (!admin && mode)
-          next = {
-            ...next,
-            theme: { ...next.theme, darkMode: mode === "dark" },
-          };
-        setData(next);
-        setLoaded(true);
-        if (admin && (await (await fetch("/api/session")).json()).ok) {
-          setIsAdminAuth(true);
-          setView("admin-dashboard");
-        }
-      } catch (e) {
-        showToast("Could not load saved data. Refresh to try again.", "info");
+  const loadPortfolio = async () => {
+    if (portfolioRequest.current) return;
+    portfolioRequest.current = true;
+    setLoadError(false);
+    try {
+      const response = await fetch("/api/portfolio");
+      if (!response.ok) throw new Error("Portfolio request failed");
+      let saved = await response.json();
+      const admin = window.__PAGE__ === "admin";
+      if (!saved && admin)
+        saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
+      if (!saved && !admin)
+        throw new Error("Portfolio response did not contain data");
+      let next = normalizePortfolioData(saved);
+      const mode = localStorage.getItem("theme");
+      if (!admin && mode)
+        next = {
+          ...next,
+          theme: { ...next.theme, darkMode: mode === "dark" },
+        };
+      portfolioSaver.current.markSaved(next);
+      setData(next);
+      setLandingDraft(next.landingPageSettings);
+      setLandingResumeDraft(next.resumeFile);
+      setWelcomeDraft(next.welcomeMessageSettings);
+      setLandingDraftDirty(false);
+      setLandingResumeDirty(false);
+      setWelcomeDraftDirty(false);
+      setLandingSaveFeedback({ status: "idle", message: "" });
+      setWelcomeSaveFeedback({ status: "idle", message: "" });
+      setLoaded(true);
+      if (admin && (await (await fetch("/api/session")).json()).ok) {
+        setIsAdminAuth(true);
+        setView("admin-dashboard");
       }
-    })();
+    } catch (e) {
+      if (window.__PAGE__ === "admin") {
+        showToast("Could not load saved data. Refresh to try again.", "info");
+      } else {
+        setLoadError(true);
+      }
+    } finally {
+      portfolioRequest.current = false;
+    }
+  };
+
+  useEffect(() => {
+    loadPortfolio();
   }, []);
 
-  const save = async (notify) => {
-    const res = await fetch("/api/portfolio", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(data),
-    }).catch(() => null);
-    if (res?.ok) return notify && showToast("Saved and published");
-    if (res?.status === 401) {
-      setIsAdminAuth(false);
-      setView("admin-login");
+  const savePortfolioData = (snapshot, force = false) =>
+    portfolioSaver.current.save(snapshot, { force });
+
+  const save = async (notify, snapshot = data, force = notify) => {
+    const result = await savePortfolioData(snapshot, force);
+    if (notify) {
+      showToast(
+        result.ok ? "Saved and published" : result.error,
+        result.ok ? "success" : "info",
+      );
+    } else if (!result.ok) {
+      showToast(result.error, "info");
     }
-    showToast(
-      res?.status === 401 ? "Session expired. Sign in again." : "Save failed.",
-      "info",
-    );
+    return result;
   };
 
   useEffect(() => {
     if (!loaded || view !== "admin-dashboard") return;
-    const t = setTimeout(() => save(false), 700);
+    if (portfolioSaver.current.isSaved(data)) return;
+    const t = setTimeout(() => {
+      save(false, data);
+    }, 700);
     return () => clearTimeout(t);
   }, [data]);
 
@@ -568,6 +722,20 @@ export default function App() {
     setToast({ message, type });
     setTimeout(() => setToast(null), 3200);
   };
+
+  useEffect(() => {
+    if (!landingDraftDirty) setLandingDraft(data.landingPageSettings);
+    if (!landingResumeDirty) setLandingResumeDraft(data.resumeFile);
+    if (!welcomeDraftDirty)
+      setWelcomeDraft(data.welcomeMessageSettings);
+  }, [
+    data.landingPageSettings,
+    data.resumeFile,
+    data.welcomeMessageSettings,
+    landingDraftDirty,
+    landingResumeDirty,
+    welcomeDraftDirty,
+  ]);
 
   const accent = data.theme.primaryColor || "#008C65";
   const dark = data.theme.darkMode;
@@ -584,6 +752,16 @@ export default function App() {
   const navBg = dark
     ? "bg-[#0F1715]/90 border-b border-[#243B34]"
     : "bg-[#FFFFFF]/90 border-b border-[#E2E8E5]";
+  const adminFieldClass = dark
+    ? "w-full px-3 py-2 rounded-lg border bg-[#0F1715] border-[#243B34] text-white"
+    : "w-full px-3 py-2 rounded-lg border bg-[#F3F5F4] border-[#D1DBD6] text-[#252B2A]";
+  const isSettingsTab = ["landingSettings", "welcomeSettings"].includes(
+    adminTab,
+  );
+  const activeSettingsFeedback =
+    adminTab === "landingSettings"
+      ? landingSaveFeedback
+      : welcomeSaveFeedback;
 
   const toggleDarkMode = () => {
     localStorage.setItem("theme", dark ? "light" : "dark");
@@ -649,11 +827,136 @@ export default function App() {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = (ev) => callback(ev.target.result, file.name);
+    reader.onerror = () => showToast("The selected file could not be read.", "info");
     reader.readAsDataURL(file);
+  };
+
+  const uploadSettingImage = async (
+    file,
+    field,
+    setDraft,
+    setDirty,
+    setFeedback,
+  ) => {
+    if (!file) return;
+    try {
+      const photo = await compressImageFile(file);
+      setDraft((prev) => ({ ...prev, [field]: photo }));
+      setDirty(true);
+      setFeedback({ status: "idle", message: "" });
+    } catch (error) {
+      showToast(
+        error instanceof Error ? error.message : "The image could not be uploaded.",
+        "info",
+      );
+    }
+  };
+
+  const uploadLandingResume = (file) => {
+    if (!file) return;
+    if (
+      file.type !== "application/pdf" &&
+      !file.name.toLowerCase().endsWith(".pdf")
+    ) {
+      showToast("Choose a PDF resume file.", "info");
+      return;
+    }
+    if (file.size > MAX_RESUME_FILE_BYTES) {
+      showToast("Choose a resume PDF smaller than 4 MB.", "info");
+      return;
+    }
+    handleFileUpload(file, (fileData, fileName) => {
+      setLandingResumeDraft({
+        ...data.resumeFile,
+        fileData,
+        fileName,
+        updatedAt: new Date().toISOString(),
+      });
+      setLandingResumeDirty(true);
+      setLandingSaveFeedback({ status: "idle", message: "" });
+    });
+  };
+
+  const updateLandingDraft = (field, value) => {
+    setLandingDraft((prev) => ({ ...prev, [field]: value }));
+    setLandingDraftDirty(true);
+    setLandingSaveFeedback({ status: "idle", message: "" });
+  };
+
+  const updateWelcomeDraft = (field, value) => {
+    setWelcomeDraft((prev) => ({ ...prev, [field]: value }));
+    setWelcomeDraftDirty(true);
+    setWelcomeSaveFeedback({ status: "idle", message: "" });
+  };
+
+  const commitLandingSettings = async () => {
+    if (landingSaveFeedback.status === "saving") return;
+    setLandingSaveFeedback({ status: "saving", message: "Saving..." });
+    const landingSettings = { ...landingDraft };
+    const resumeFile = landingResumeDirty
+      ? { ...landingResumeDraft }
+      : data.resumeFile;
+    const next = {
+      ...data,
+      landingPageSettings: landingSettings,
+      resumeFile,
+    };
+    const result = await savePortfolioData(next, true);
+    if (!result.ok) {
+      setLandingSaveFeedback({ status: "error", message: result.error });
+      return;
+    }
+
+    setData((current) => ({
+      ...current,
+      landingPageSettings: landingSettings,
+      ...(landingResumeDirty ? { resumeFile } : {}),
+    }));
+    setLandingDraftDirty(false);
+    if (landingResumeDirty) setLandingResumeDirty(false);
+    setPreviewMode(null);
+    setLandingSaveFeedback({
+      status: "success",
+      message: "Changes saved successfully!",
+    });
+  };
+
+  const commitWelcomeSettings = async () => {
+    if (welcomeSaveFeedback.status === "saving") return;
+    setWelcomeSaveFeedback({ status: "saving", message: "Saving..." });
+    const welcomeSettings = { ...welcomeDraft };
+    const next = {
+      ...data,
+      welcomeMessageSettings: welcomeSettings,
+    };
+    const result = await savePortfolioData(next, true);
+    if (!result.ok) {
+      setWelcomeSaveFeedback({ status: "error", message: result.error });
+      return;
+    }
+
+    setData((current) => ({
+      ...current,
+      welcomeMessageSettings: welcomeSettings,
+    }));
+    setWelcomeDraftDirty(false);
+    setPreviewMode(null);
+    setWelcomeSaveFeedback({
+      status: "success",
+      message: "Changes saved successfully!",
+    });
   };
 
   const resetToDefaults = () => {
     setData(DEFAULT_PORTFOLIO_DATA);
+    setLandingDraft(DEFAULT_PORTFOLIO_DATA.landingPageSettings);
+    setLandingResumeDraft(DEFAULT_PORTFOLIO_DATA.resumeFile);
+    setWelcomeDraft(DEFAULT_PORTFOLIO_DATA.welcomeMessageSettings);
+    setLandingDraftDirty(false);
+    setLandingResumeDirty(false);
+    setWelcomeDraftDirty(false);
+    setLandingSaveFeedback({ status: "idle", message: "" });
+    setWelcomeSaveFeedback({ status: "idle", message: "" });
     showToast("Portfolio reset to resume defaults.");
   };
 
@@ -713,6 +1016,63 @@ export default function App() {
         <span className="text-sm font-medium">{toast.message}</span>
       </div>
     ) : null;
+
+  const SettingsSaveFeedback = ({ feedback }) => {
+    if (feedback.status === "idle") return null;
+    const colorClass =
+      feedback.status === "success"
+        ? dark
+          ? "border-emerald-700 bg-emerald-950/50 text-emerald-200"
+          : "border-emerald-200 bg-emerald-50 text-emerald-800"
+        : feedback.status === "error"
+          ? dark
+            ? "border-red-800 bg-red-950/40 text-red-200"
+            : "border-red-200 bg-red-50 text-red-800"
+          : dark
+            ? "border-[#243B34] bg-[#0F1715] text-[#A7F3D0]"
+            : "border-[#D1DBD6] bg-white text-[#064E3B]";
+    return (
+      <div
+        role={feedback.status === "error" ? "alert" : "status"}
+        aria-live="polite"
+        className={`flex items-center gap-2 rounded-xl border px-3.5 py-3 text-sm font-medium ${colorClass}`}
+      >
+        {feedback.status === "saving" && (
+          <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />
+        )}
+        {feedback.message}
+      </div>
+    );
+  };
+
+  if (view === "admin-dashboard" && isAdminAuth && previewMode) {
+    return (
+      <div className="fixed inset-0 z-[1100] overflow-auto bg-black">
+        <button
+          type="button"
+          onClick={() => setPreviewMode(null)}
+          className="fixed right-4 top-4 z-[1101] flex items-center gap-2 rounded-xl bg-[#064E3B] px-4 py-2 text-sm font-semibold text-white shadow-lg"
+        >
+          <X className="h-4 w-4" /> Back to settings
+        </button>
+        {previewMode === "landing" ? (
+          <LandingPage
+            settings={landingDraft}
+            resumeFile={
+              landingResumeDirty ? landingResumeDraft : data.resumeFile
+            }
+            onExplore={() => setPreviewMode(null)}
+          />
+        ) : (
+          <WelcomeMessage
+            photo={welcomeDraft.photo || undefined}
+            heading={welcomeDraft.heading}
+            subtitle={welcomeDraft.subtitle}
+          />
+        )}
+      </div>
+    );
+  }
 
   // ==========================
   // ADMIN LOGIN VIEW
@@ -821,6 +1181,12 @@ export default function App() {
   if (view === "admin-dashboard" && isAdminAuth) {
     const adminMenu = [
       { id: "overview", label: "Overview", icon: LayoutDashboard },
+      { id: "landingSettings", label: "Landing Page Settings", icon: Layout },
+      {
+        id: "welcomeSettings",
+        label: "Welcome Message Settings",
+        icon: Sparkles,
+      },
       { id: "personal", label: "Profile", icon: User },
       { id: "about", label: "About", icon: Terminal },
       { id: "social", label: "Social Links", icon: Github },
@@ -992,6 +1358,7 @@ export default function App() {
             </div>
             <button
               onClick={toggleDarkMode}
+              disabled={pendingSaveCount > 0}
               className="p-2 rounded-lg hover:bg-emerald-500/10"
             >
               {dark ? (
@@ -1010,13 +1377,14 @@ export default function App() {
                 <button
                   key={item.id}
                   onClick={() => setAdminTab(item.id)}
+                  disabled={pendingSaveCount > 0}
                   className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-medium whitespace-nowrap transition ${
                     active
                       ? "text-white shadow-sm"
                       : dark
                         ? "text-[#A7C4BC] hover:bg-[#16221F]"
                         : "text-[#252B2A] hover:bg-[#F3F5F4]"
-                  }`}
+                  } disabled:cursor-not-allowed disabled:opacity-60`}
                   style={active ? { backgroundColor: accent } : undefined}
                 >
                   <Icon className="w-4 h-4" />
@@ -1029,18 +1397,20 @@ export default function App() {
           <div className="p-4 border-t border-emerald-900/10 flex flex-row lg:flex-col gap-2">
             <button
               onClick={() => window.location.assign("/")}
-              className="flex-1 py-2.5 px-3 rounded-xl text-sm font-semibold text-white flex items-center justify-center gap-2 shadow-sm hover:opacity-95"
+              disabled={pendingSaveCount > 0}
+              className="flex-1 py-2.5 px-3 rounded-xl text-sm font-semibold text-white flex items-center justify-center gap-2 shadow-sm hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-60"
               style={{ backgroundColor: "#064E3B" }}
             >
               <Eye className="w-4 h-4" /> View Live Portfolio
             </button>
             <button
               onClick={handleLogout}
+              disabled={pendingSaveCount > 0}
               className={`py-2 px-3 rounded-xl text-sm font-medium border flex items-center justify-center gap-2 ${
                 dark
                   ? "border-[#243B34] hover:bg-[#16221F]"
                   : "border-[#D1DBD6] hover:bg-[#F3F5F4]"
-              }`}
+              } disabled:cursor-not-allowed disabled:opacity-60`}
             >
               <LogOut className="w-4 h-4" /> Logout
             </button>
@@ -1055,16 +1425,38 @@ export default function App() {
                 {adminMenu.find((m) => m.id === adminTab)?.label}
               </h1>
               <p className={`text-sm ${textMuted}`}>
-                All edits automatically save to browser storage and reflect live
-                on your portfolio.
+                All edits automatically save to your portfolio and reflect
+                live.
               </p>
             </div>
             <button
-              onClick={() => save(true)}
-              className="px-4 py-2 rounded-xl text-sm font-semibold text-white flex items-center gap-2 shadow-sm"
+              onClick={() => {
+                if (adminTab === "landingSettings") {
+                  commitLandingSettings();
+                } else if (adminTab === "welcomeSettings") {
+                  commitWelcomeSettings();
+                } else {
+                  save(true);
+                }
+              }}
+              disabled={
+                pendingSaveCount > 0 ||
+                (isSettingsTab && activeSettingsFeedback.status === "saving")
+              }
+              aria-busy={pendingSaveCount > 0}
+              className="px-4 py-2 rounded-xl text-sm font-semibold text-white flex items-center gap-2 shadow-sm disabled:cursor-not-allowed disabled:opacity-70"
               style={{ backgroundColor: accent }}
             >
-              <Check className="w-4 h-4" /> Save & Publish
+              {pendingSaveCount > 0 ||
+              (isSettingsTab && activeSettingsFeedback.status === "saving") ? (
+                <>
+                  <RefreshCw className="h-4 w-4 animate-spin" /> Saving...
+                </>
+              ) : (
+                <>
+                  <Check className="w-4 h-4" /> Save & Publish
+                </>
+              )}
             </button>
           </div>
 
@@ -1148,6 +1540,223 @@ export default function App() {
                 </div>
               </div>
             </div>
+          )}
+
+          {/* LANDING PAGE SETTINGS */}
+          {adminTab === "landingSettings" && (
+            <section className={`p-6 rounded-2xl shadow-sm space-y-6 ${cardBg}`}>
+              <p className={`text-sm ${textMuted}`}>
+                These settings affect only the public landing page. Resume
+                changes also update the existing portfolio resume download.
+              </p>
+              <SettingsSaveFeedback feedback={landingSaveFeedback} />
+              <div className="grid gap-5 md:grid-cols-2">
+                <label className="space-y-2 text-sm font-medium">
+                  <span>Name</span>
+                  <input
+                    value={landingDraft.name}
+                    onChange={(e) => updateLandingDraft("name", e.target.value)}
+                    disabled={landingSaveFeedback.status === "saving"}
+                    className={adminFieldClass}
+                  />
+                </label>
+                <label className="space-y-2 text-sm font-medium">
+                  <span>Explore button text</span>
+                  <input
+                    value={landingDraft.exploreButtonText}
+                    onChange={(e) =>
+                      updateLandingDraft("exploreButtonText", e.target.value)
+                    }
+                    disabled={landingSaveFeedback.status === "saving"}
+                    className={adminFieldClass}
+                  />
+                </label>
+                <label className="space-y-2 text-sm font-medium md:col-span-2">
+                  <span>Tagline</span>
+                  <textarea
+                    rows={2}
+                    value={landingDraft.tagline}
+                    onChange={(e) => updateLandingDraft("tagline", e.target.value)}
+                    disabled={landingSaveFeedback.status === "saving"}
+                    className={adminFieldClass}
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 border-t border-emerald-900/10 pt-5">
+                {landingDraft.profilePhoto ? (
+                  <img
+                    src={landingDraft.profilePhoto}
+                    alt="Landing page profile preview"
+                    className="h-20 w-20 rounded-full border object-cover"
+                  />
+                ) : (
+                  <div className="grid h-20 w-20 place-items-center rounded-full bg-[#008C65] text-xl font-bold text-white">
+                    KM
+                  </div>
+                )}
+                <div className="space-y-2">
+                  <p className="text-sm font-semibold">Landing page photo</p>
+                  <label
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold text-white"
+                    style={{ backgroundColor: accent }}
+                  >
+                    <Upload className="h-3.5 w-3.5" /> Upload photo
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,image/gif"
+                      className="hidden"
+                      disabled={landingSaveFeedback.status === "saving"}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        uploadSettingImage(
+                          file,
+                          "profilePhoto",
+                          setLandingDraft,
+                          setLandingDraftDirty,
+                          setLandingSaveFeedback,
+                        );
+                      }}
+                    />
+                  </label>
+                  <p className={`text-xs ${textMuted}`}>
+                    Photos are compressed before being stored.
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-3 border-t border-emerald-900/10 pt-5">
+                <div>
+                  <p className="text-sm font-semibold">Resume PDF</p>
+                  <p className={`text-xs ${textMuted}`}>
+                    {landingResumeDraft?.fileData
+                      ? `Current file: ${landingResumeDraft.fileName}`
+                      : "Using the default resume until a PDF is uploaded."}
+                  </p>
+                </div>
+                <label
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold text-white"
+                  style={{ backgroundColor: accent }}
+                >
+                  <Upload className="h-3.5 w-3.5" /> Upload or replace resume
+                  <input
+                    type="file"
+                    accept="application/pdf,.pdf"
+                    className="hidden"
+                    disabled={landingSaveFeedback.status === "saving"}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = "";
+                      uploadLandingResume(file);
+                    }}
+                  />
+                </label>
+                <p className={`text-xs ${textMuted}`}>
+                  PDF files must be 4 MB or smaller. The latest upload is also
+                  used by the existing portfolio resume download.
+                </p>
+              </div>
+
+              <div className="flex justify-end border-t border-emerald-900/10 pt-5">
+                <button
+                  type="button"
+                  onClick={() => setPreviewMode("landing")}
+                  className="rounded-xl border border-[#008C65]/40 px-4 py-2 text-sm font-semibold hover:bg-emerald-500/10"
+                >
+                  Preview landing page
+                </button>
+              </div>
+            </section>
+          )}
+
+          {/* WELCOME MESSAGE SETTINGS */}
+          {adminTab === "welcomeSettings" && (
+            <section className={`p-6 rounded-2xl shadow-sm space-y-6 ${cardBg}`}>
+              <p className={`text-sm ${textMuted}`}>
+                These settings affect only the welcome message shown while the
+                latest portfolio data is loading.
+              </p>
+              <SettingsSaveFeedback feedback={welcomeSaveFeedback} />
+              <div className="grid gap-5">
+                <label className="space-y-2 text-sm font-medium">
+                  <span>Welcome heading</span>
+                  <input
+                    value={welcomeDraft.heading}
+                    onChange={(e) =>
+                      updateWelcomeDraft("heading", e.target.value)
+                    }
+                    disabled={welcomeSaveFeedback.status === "saving"}
+                    className={adminFieldClass}
+                  />
+                </label>
+                <label className="space-y-2 text-sm font-medium">
+                  <span>Welcome subtitle</span>
+                  <textarea
+                    rows={2}
+                    value={welcomeDraft.subtitle}
+                    onChange={(e) =>
+                      updateWelcomeDraft("subtitle", e.target.value)
+                    }
+                    disabled={welcomeSaveFeedback.status === "saving"}
+                    className={adminFieldClass}
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 border-t border-emerald-900/10 pt-5">
+                {welcomeDraft.photo ? (
+                  <img
+                    src={welcomeDraft.photo}
+                    alt="Welcome screen photo preview"
+                    className="h-20 w-20 rounded-full border object-cover"
+                  />
+                ) : (
+                  <div className="grid h-20 w-20 place-items-center rounded-full bg-[#008C65] text-xl font-bold text-white">
+                    KM
+                  </div>
+                )}
+                <div className="space-y-2">
+                  <p className="text-sm font-semibold">Welcome screen photo</p>
+                  <label
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold text-white"
+                    style={{ backgroundColor: accent }}
+                  >
+                    <Upload className="h-3.5 w-3.5" /> Upload photo
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,image/gif"
+                      className="hidden"
+                      disabled={welcomeSaveFeedback.status === "saving"}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        uploadSettingImage(
+                          file,
+                          "photo",
+                          setWelcomeDraft,
+                          setWelcomeDraftDirty,
+                          setWelcomeSaveFeedback,
+                        );
+                      }}
+                    />
+                  </label>
+                  <p className={`text-xs ${textMuted}`}>
+                    Photos are compressed before being stored.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex justify-end border-t border-emerald-900/10 pt-5">
+                <button
+                  type="button"
+                  onClick={() => setPreviewMode("welcome")}
+                  className="rounded-xl border border-[#008C65]/40 px-4 py-2 text-sm font-semibold hover:bg-emerald-500/10"
+                >
+                  Preview welcome message
+                </button>
+              </div>
+            </section>
           )}
 
           {/* PERSONAL & THEME */}
@@ -2049,6 +2658,41 @@ export default function App() {
   // ==========================
   // PUBLIC PORTFOLIO VIEW
   // ==========================
+  if (!loaded && !loadError) {
+    const welcome = initialWelcomeMessage || data.welcomeMessageSettings;
+    return (
+      <WelcomeMessage
+        photo={welcome.photo || undefined}
+        heading={welcome.heading}
+        subtitle={welcome.subtitle}
+      />
+    );
+  }
+
+  if (!loaded) {
+    return (
+      <main
+        className={`min-h-screen flex items-center justify-center p-6 transition-colors ${bgMain}`}
+      >
+        <div className="w-full max-w-sm text-center">
+          <div role="alert">
+            <p className={`mb-5 ${textMuted}`}>
+              We couldn’t load the latest portfolio. Please check your connection and try again.
+            </p>
+            <button
+              type="button"
+              onClick={loadPortfolio}
+              className="rounded-xl px-5 py-3 font-semibold text-white shadow-md transition hover:opacity-90"
+              style={{ backgroundColor: accent }}
+            >
+              Try again
+            </button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <div className={`pf min-h-screen transition-colors duration-300 ${bgMain}`}>
       <style>{CSS}</style>
