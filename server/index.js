@@ -4,6 +4,7 @@ import crypto from "crypto";
 import express from "express";
 import bcrypt from "bcryptjs";
 import rateLimit from "express-rate-limit";
+import { init, load, save, isValid } from "./db.js";
 
 const dev = process.argv.includes("--dev");
 const {
@@ -16,8 +17,7 @@ if (!ADMIN_PASSWORD_HASH) {
   console.error('Run "npm run setup" first.');
   process.exit(1);
 }
-const FILE = "data/portfolio.json",
-  TTL = 60 * 60 * 1000,
+const TTL = 60 * 60 * 1000,
   sessions = new Map();
 const app = express();
 app.set("trust proxy", 1);
@@ -56,23 +56,26 @@ app.post("/api/logout", (req, res) => {
   res.clearCookie("sid", cookie).json({ ok: true });
 });
 app.get("/api/session", (req, res) => res.json({ ok: authed(req) }));
-app.get("/api/portfolio", (req, res) =>
-  res.json(fs.existsSync(FILE) ? JSON.parse(fs.readFileSync(FILE)) : null),
-);
-app.put("/api/portfolio", (req, res) => {
+const dbError = (res, e) => {
+  console.error("Database error:", e.message);
+  res.status(503).json({ error: "Database unavailable. Please try again." });
+};
+app.get("/api/portfolio", async (req, res) => {
+  try {
+    res.json(await load());
+  } catch (e) {
+    dbError(res, e);
+  }
+});
+app.put("/api/portfolio", async (req, res) => {
   if (!authed(req)) return res.sendStatus(401);
-  const d = req.body;
-  if (
-    !d?.personal ||
-    !d.theme ||
-    !["skills", "projects", "experience", "education"].every((k) =>
-      Array.isArray(d[k]),
-    )
-  )
-    return res.sendStatus(400);
-  fs.mkdirSync("data", { recursive: true });
-  fs.writeFileSync(FILE, JSON.stringify(d));
-  res.json({ ok: true });
+  if (!isValid(req.body)) return res.sendStatus(400);
+  try {
+    await save(req.body);
+    res.json({ ok: true });
+  } catch (e) {
+    dbError(res, e);
+  }
 });
 app.use("/api", (req, res) => res.sendStatus(404));
 
@@ -98,4 +101,5 @@ app.use(async (req, res) => {
   }
   res.status(page === "404" ? 404 : 200).send(html);
 });
+init().catch((e) => console.error("Database not ready:", e.message));
 app.listen(PORT, "0.0.0.0", () => console.log(`Portfolio listening on ${PORT}`));
