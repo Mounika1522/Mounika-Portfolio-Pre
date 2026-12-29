@@ -1,4 +1,10 @@
 [[redirects]]
+  from = "/manage-auron-7x9"
+  to = "https://mounika-portfolio-pre.onrender.com/manage-auron-7x9"
+  status = 200
+  force = true
+
+[[redirects]]
   from = "/api/*"
   to = "https://mounika-portfolio-pre.onrender.com/api/:splat"
   status = 200
